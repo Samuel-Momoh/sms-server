@@ -815,6 +815,38 @@ socket.on('gps:update', (telemetry) => {
 });
 ```
 
+#### `gps:status_change` (Ignition & Door Changes)
+Fires once each time the ignition or a door changes state. The same change is also sent as an FCM push (`data.type = "STATUS_CHANGE"`, see 9.4).
+
+| `statusType` | Meaning |
+|---|---|
+| `IGNITION_ON` | Ignition (ACC) switched on |
+| `IGNITION_OFF` | Ignition (ACC) switched off |
+| `DOOR_OPEN` | A door was opened (HQ/Cantrack trackers with a door input only) |
+| `DOOR_CLOSED` | Doors closed again |
+
+```javascript
+socket.on('gps:status_change', (evt) => {
+  // evt.statusType, evt.title, evt.body: ready to show as an in-app banner
+  console.log(evt.imei, evt.statusType, evt.accOn, evt.doorOpen, evt.latitude, evt.longitude, evt.timestamp);
+});
+```
+The first report after the server restarts only records the current state, so it does not produce a `gps:status_change`.
+
+#### `gps:alarm` (Alarm Raised)
+Fires once when an alarm is **newly raised**. It does not repeat while the tracker keeps reporting the same alarm, and fires again if the alarm clears and is raised again. Each alarm is also sent as an FCM push (`data.type = "ALARM"`).
+
+- `alarms`: the alarms raised by this report, e.g. `["BATTERY_REMOVED"]`
+- `activeAlarms`: every alarm currently active on the tracker
+
+Alarm codes: `SOS`, `POWER_CUT`, `VIBRATION`, `LOW_BATTERY`, `OVERSPEED`, `FENCE_IN`, `FENCE_OUT`, `ANTI_TAMPER`, `BATTERY_REMOVED`.
+
+```javascript
+socket.on('gps:alarm', (evt) => {
+  console.log(evt.imei, evt.alarms, evt.activeAlarms);
+});
+```
+
 #### `gps:heartbeat` (Tracker Ping & Battery Status)
 ```javascript
 socket.on('gps:heartbeat', (data) => {
@@ -1007,6 +1039,15 @@ Use this API to test Firebase push notifications arriving on your phone when the
 }
 ```
 
+#### Test 2b: Send Pure Ignition / Door Push (By IMEI)
+Status types in `alarms` are sent as `type: "STATUS_CHANGE"` pushes.
+```json
+{
+  "imei": "867232054850970",
+  "alarms": ["IGNITION_ON", "DOOR_OPEN"]
+}
+```
+
 #### Test 3: Send Pure Push Directly to Token
 ```json
 {
@@ -1016,6 +1057,23 @@ Use this API to test Firebase push notifications arriving on your phone when the
 }
 ```
 
+
+---
+
+### 9.4 Push Payloads Sent by the Server
+Every push carries a `data` object (all values are strings) next to the visible title/body.
+
+**Alarm** (`gps:alarm` has the same alarm):
+```json
+{ "type": "ALARM", "alarmType": "BATTERY_REMOVED", "imei": "867232054850970", "deviceName": "", "latitude": "4.888", "longitude": "6.913", "speed": "0", "timestamp": "2026-12-12 12:00:00 UTC", "click_action": "FLUTTER_NOTIFICATION_CLICK" }
+```
+
+**Ignition / door change** (`gps:status_change` has the same change):
+```json
+{ "type": "STATUS_CHANGE", "statusType": "IGNITION_ON", "imei": "867232054850970", "deviceName": "", "latitude": "4.888", "longitude": "6.913", "speed": "0", "timestamp": "2026-12-12 12:00:00 UTC", "click_action": "FLUTTER_NOTIFICATION_CLICK" }
+```
+
+To fire both the socket event and the push for a status change from a test, call `POST /api/gps/test/emit` with `{ "imei": "...", "statusType": "IGNITION_ON" }` (or `IGNITION_OFF`, `DOOR_OPEN`, `DOOR_CLOSED`; comma-separated for several).
 
 ---
 

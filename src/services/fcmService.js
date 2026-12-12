@@ -264,6 +264,26 @@ function getAlarmNotificationContent(alarmType, deviceName, imei, speed) {
         title: '🪓 Battery Detached',
         body: `Tracker unit or power cable was removed from ${devLabel}!`,
       };
+    case 'IGNITION_ON':
+      return {
+        title: '🔑 Ignition On',
+        body: `Ignition was switched ON on ${devLabel}.`,
+      };
+    case 'IGNITION_OFF':
+      return {
+        title: '🅿️ Ignition Off',
+        body: `Ignition was switched OFF on ${devLabel}.`,
+      };
+    case 'DOOR_OPEN':
+      return {
+        title: '🚪 Door Opened',
+        body: `A door was opened on ${devLabel}.`,
+      };
+    case 'DOOR_CLOSED':
+      return {
+        title: '🚪 Door Closed',
+        body: `The doors on ${devLabel} are closed.`,
+      };
     default:
       return {
         title: `⚠️ Alert: ${alarmType}`,
@@ -316,6 +336,49 @@ async function sendDeviceAlarmNotification({
     await sendPushNotification(tokens, notificationPayload);
   } catch (err) {
     logger.error('FCM_ALARM_DISPATCH_ERROR', { imei, alarmType, error: err.message });
+  }
+}
+
+/**
+ * Dispatch a vehicle status change push (IGNITION_ON/OFF, DOOR_OPEN/CLOSED)
+ * to the device owner's registered phone tokens.
+ */
+async function sendDeviceStatusNotification({
+  imei,
+  deviceName = '',
+  statusType,
+  latitude,
+  longitude,
+  speed,
+  timestamp,
+}) {
+  if (!imei || !statusType) return;
+
+  try {
+    const tokens = await getDeviceOwnerFcmTokens(imei);
+    if (!tokens || tokens.length === 0) {
+      logger.info('FCM_NO_TOKENS_FOR_DEVICE', { imei, statusType });
+      return;
+    }
+
+    const { title, body } = getAlarmNotificationContent(statusType, deviceName, imei, speed);
+
+    await sendPushNotification(tokens, {
+      title,
+      body,
+      data: {
+        type: 'STATUS_CHANGE',
+        statusType: String(statusType).toUpperCase(),
+        imei: String(imei),
+        deviceName: deviceName || '',
+        latitude: latitude ? String(latitude) : '',
+        longitude: longitude ? String(longitude) : '',
+        speed: speed ? String(speed) : '0',
+        timestamp: timestamp || new Date().toISOString(),
+      },
+    });
+  } catch (err) {
+    logger.error('FCM_STATUS_DISPATCH_ERROR', { imei, statusType, error: err.message });
   }
 }
 
@@ -438,6 +501,7 @@ module.exports = {
   sendSinglePushNotification,
   sendPushNotification,
   sendDeviceAlarmNotification,
+  sendDeviceStatusNotification,
   sendDeviceCommandConfirmNotification,
   getAlarmNotificationContent,
   getCommandConfirmNotificationContent,

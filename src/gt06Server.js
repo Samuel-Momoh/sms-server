@@ -23,7 +23,8 @@ const { logger } = require('./logger');
 const { gpsEventEmitter } = require('./gpsEvents');
 const { upsertDevice, saveLocationHistory } = require('./db/mysql');
 const { flushQueuedCommands } = require('./services/commandQueue');
-const { sendDeviceAlarmNotification, sendDeviceCommandConfirmNotification } = require('./services/fcmService');
+const { sendDeviceCommandConfirmNotification } = require('./services/fcmService');
+const { notifyVehicleStatus } = require('./services/vehicleStatusNotifier');
 
 // Dynamic flag checker for raw debugging
 const isRawDebug = () => process.env.GPS_RAW_DEBUG === 'true';
@@ -669,12 +670,16 @@ function formatV1Timestamp(timeRaw, dateRawOrDate, fallbackDate = new Date()) {
  *   isBackupBattery: boolean,
  *   isOilCut: boolean,
  *   doorOpen: boolean,
- *   alarms: string[]
+ *   alarms: string[],
+ *   known: boolean
  * }}
+ * `known` is false when the hex is missing or malformed: the other fields are
+ * then defaults, not readings, and must not be used to detect status changes.
  */
 function parseEquStatus(equStatusHex) {
-  if (!equStatusHex || typeof equStatusHex !== 'string' || equStatusHex.length < 8) {
+  if (!equStatusHex || typeof equStatusHex !== 'string' || !/^[0-9A-Fa-f]{8}$/.test(equStatusHex)) {
     return {
+      known: false,
       raw: equStatusHex || '',
       accOn: true,
       gpsFixed: true,
@@ -685,10 +690,11 @@ function parseEquStatus(equStatusHex) {
     };
   }
 
-  const b1 = parseInt(equStatusHex.substring(0, 2), 16) || 0xFF;
-  const b2 = parseInt(equStatusHex.substring(2, 4), 16) || 0xFF;
-  const b3 = parseInt(equStatusHex.substring(4, 6), 16) || 0xFF;
-  const b4 = parseInt(equStatusHex.substring(6, 8), 16) || 0xFF;
+  // Validated as 8 hex chars above, so 0x00 is a real reading (every flag active).
+  const b1 = parseInt(equStatusHex.substring(0, 2), 16);
+  const b2 = parseInt(equStatusHex.substring(2, 4), 16);
+  const b3 = parseInt(equStatusHex.substring(4, 6), 16);
+  const b4 = parseInt(equStatusHex.substring(6, 8), 16);
 
   const alarms = [];
 
@@ -728,6 +734,7 @@ function parseEquStatus(equStatusHex) {
   if (isFenceOutAlarm) alarms.push('FENCE_OUT');
 
   return {
+    known: true,
     raw: equStatusHex,
     accOn,
     gpsFixed,
@@ -969,6 +976,12 @@ function handleGt06Location(socket, data, protocolNumber, state) {
       lastActivityAt: new Date().toISOString(),
     });
 
+    // GT06N 0x22 carries an ACC byte after the LBS block (frame length >= 0x22).
+    let accOn;
+    if (protocolNumber === 0x22 && data[2] >= 0x22 && data.length > 30) {
+      accOn = data[30] === 0x01;
+    }
+
     gpsEventEmitter.emit('gps:update', {
       imei,
       protocol: 'GT06',
@@ -976,8 +989,13 @@ function handleGt06Location(socket, data, protocolNumber, state) {
       longitude,
       speed_kmh: speed,
       gpsFixed: isGpsRealtime,
+      accOn,
       timestamp,
     });
+
+    if (accOn !== undefined) {
+      applyGt06Status(imei, { accOn }, { latitude, longitude, speed, timestamp });
+    }
   }
 }
 
@@ -1003,6 +1021,11 @@ function handleGt06Heartbeat(socket, data, state) {
     remote: `${socket.remoteAddress}:${socket.remotePort}`,
   });
 
+  // Full heartbeat (length >= 0x0A) carries terminal info, voltage, GSM, alarm/language.
+  if (imei && data[2] >= 0x0A && data.length > 4) {
+    applyGt06Status(imei, parseGt06TerminalInfo(data[4]));
+  }
+
   if (imei) {
     gpsEventEmitter.emit('gps:heartbeat', {
       imei,
@@ -1010,6 +1033,151 @@ function handleGt06Heartbeat(socket, data, state) {
       timestamp: new Date().toISOString(),
     });
   }
+}
+
+/**
+ * Decode the GT06 terminal information byte (heartbeat 0x13 and alarm 0x16).
+ *   bit0 defence on · bit1 ACC high · bit2 charging · bit3-5 alarm
+ *   (100 SOS, 011 low battery, 010 power cut, 001 shock) · bit6 GPS tracking ·
+ *   bit7 oil/electricity cut. GT06 has no door input, so doorOpen is left unset.
+ */
+function parseGt06TerminalInfo(info) {
+  const alarmBits = (info >> 3) & 0x07;
+  const alarms = [];
+  if (alarmBits === 0x04) alarms.push('SOS');
+  else if (alarmBits === 0x03) alarms.push('LOW_BATTERY');
+  else if (alarmBits === 0x02) alarms.push('POWER_CUT');
+  else if (alarmBits === 0x01) alarms.push('VIBRATION');
+
+  return {
+    raw: info.toString(16).padStart(2, '0').toUpperCase(),
+    accOn: (info & 0x02) !== 0,
+    isCharging: (info & 0x04) !== 0,
+    gpsFixed: (info & 0x40) !== 0,
+    isOilCut: (info & 0x80) !== 0,
+    alarms,
+  };
+}
+
+// GT06 0x16 alarm/language byte → alarm code
+const GT06_ALARM_CODES = {
+  0x01: 'SOS',
+  0x02: 'POWER_CUT',
+  0x03: 'VIBRATION',
+  0x04: 'FENCE_IN',
+  0x05: 'FENCE_OUT',
+  0x06: 'OVERSPEED',
+};
+
+/**
+ * Merge a GT06 status reading into the stored vehicle status and notify
+ * (socket + push) for ignition changes and newly raised alarms.
+ *
+ * @param {string} imei
+ * @param {object} update        partial status (accOn, alarms, ...)
+ * @param {object} [opts]
+ * @param {boolean} [opts.freshAlarms] alarms in `update` are new events (0x16)
+ *   and are sent even if the same alarm is already stored.
+ */
+function applyGt06Status(imei, update, {
+  latitude, longitude, speed = 0, timestamp, freshAlarms = false,
+} = {}) {
+  const prevState = deviceStates.get(imei);
+  const prevStatus = prevState?.vehicleStatus || null;
+  const base = prevStatus?.known ? prevStatus : { alarms: [] };
+  const nextStatus = {
+    ...base,
+    ...update,
+    known: true,
+    alarms: update.alarms !== undefined ? update.alarms : (base.alarms || []),
+  };
+
+  updateDeviceState(imei, { vehicleStatus: nextStatus });
+
+  const lastLoc = prevState?.lastLocation || {};
+  notifyVehicleStatus({
+    imei,
+    prevStatus: freshAlarms && prevStatus ? { ...prevStatus, alarms: [] } : prevStatus,
+    nextStatus,
+    deviceName: prevState?.name || '',
+    protocol: 'GT06',
+    latitude: latitude ?? lastLoc.latitude ?? null,
+    longitude: longitude ?? lastLoc.longitude ?? null,
+    speed,
+    timestamp: timestamp || new Date().toISOString(),
+  });
+}
+
+/**
+ * GT06 0x16 alarm packet: GPS (18) + LBS (9) + terminal info, voltage, GSM, alarm, language.
+ */
+function handleGt06Alarm(socket, data, state) {
+  if (state) state.lastActivityAt = new Date().toISOString();
+  else if (socket._trackerState) socket._trackerState.lastActivityAt = new Date().toISOString();
+
+  const serialNo = data.subarray(data.length - 6, data.length - 4);
+  socket.write(buildAck(0x16, serialNo), (err) => {
+    if (err) {
+      logger.error('GT06_WRITE_ERROR', {
+        remote: `${socket.remoteAddress}:${socket.remotePort}`,
+        message: err.message,
+      });
+    }
+  });
+
+  const imei = (state && state.imei) || (socket._trackerState && socket._trackerState.imei) || null;
+  if (!imei || data[2] < 0x25 || data.length < 36) {
+    logger.warn('GT06_ALARM_UNPARSED', {
+      remote: `${socket.remoteAddress}:${socket.remotePort}`,
+      imei: imei || undefined,
+      hex: data.toString('hex'),
+    });
+    return;
+  }
+
+  const pad = (n) => String(n).padStart(2, '0');
+  const timestamp = `20${pad(data[4])}-${pad(data[5])}-${pad(data[6])} ${pad(data[7])}:${pad(data[8])}:${pad(data[9])} UTC`;
+  let lat = data.readUInt32BE(11) / 1800000.0;
+  let lon = data.readUInt32BE(15) / 1800000.0;
+  const speed = data[19];
+  const courseStatus = data.readUInt16BE(20);
+  if ((courseStatus & 0x0400) === 0) lat = -lat;
+  if ((courseStatus & 0x0800) !== 0) lon = -lon;
+  const latitude = parseFloat(lat.toFixed(6));
+  const longitude = parseFloat(lon.toFixed(6));
+
+  const status = parseGt06TerminalInfo(data[31]);
+  const alarmCode = data[34];
+  const alarm = GT06_ALARM_CODES[alarmCode];
+  if (alarm && !status.alarms.includes(alarm)) status.alarms.push(alarm);
+
+  logger.info('GT06_ALARM', {
+    imei,
+    alarmCode: `0x${alarmCode.toString(16).padStart(2, '0')}`,
+    alarms: status.alarms,
+    accOn: status.accOn,
+    latitude,
+    longitude,
+    timestamp,
+  });
+
+  updateDeviceState(imei, {
+    lastLocation: { latitude, longitude, speed_kmh: speed, timestamp },
+    lastActivityAt: new Date().toISOString(),
+  });
+
+  gpsEventEmitter.emit('gps:update', {
+    imei,
+    protocol: 'GT06',
+    latitude,
+    longitude,
+    speed_kmh: speed,
+    accOn: status.accOn,
+    alarms: status.alarms.length > 0 ? status.alarms : undefined,
+    timestamp,
+  });
+
+  applyGt06Status(imei, status, { latitude, longitude, speed, timestamp, freshAlarms: true });
 }
 
 function handleGt06Packet(socket, frame, state) {
@@ -1035,6 +1203,7 @@ function handleGt06Packet(socket, frame, state) {
     case 0x12:
     case 0x22: handleGt06Location(socket, frame, protocolNumber, state); break;
     case 0x13: handleGt06Heartbeat(socket, frame, state); break;
+    case 0x16: handleGt06Alarm(socket, frame, state); break;
     default:
       logger.warn('GT06_UNKNOWN_PROTOCOL', {
         remote: `${socket.remoteAddress}:${socket.remotePort}`,
@@ -1234,6 +1403,9 @@ function handleHqGps(socket, imei, fields, state, cmd = 'V1') {
 
   logger.info('HQ_GPS_UPDATE', payload);
 
+  const prevState = deviceStates.get(imei);
+  const prevStatus = prevState?.vehicleStatus || null;
+
   updateDeviceState(imei, {
     lastLocation: {
       latitude,
@@ -1244,32 +1416,26 @@ function handleHqGps(socket, imei, fields, state, cmd = 'V1') {
       gpsStatus,
       timestamp,
     },
-    vehicleStatus,
+    // Keep the last real reading if this report carried no valid status.
+    vehicleStatus: vehicleStatus.known ? vehicleStatus : (prevStatus || vehicleStatus),
     lastActivityAt: new Date().toISOString(),
   });
 
   gpsEventEmitter.emit('gps:update', payload);
 
-  if (vehicleStatus.alarms && vehicleStatus.alarms.length > 0) {
-    gpsEventEmitter.emit('gps:alarm', payload);
-
-    // Dispatch FCM Push Notification for each alarm in background
-    const devState = getDeviceState(imei);
-    const devName = devState?.name || '';
-    for (const alarmType of vehicleStatus.alarms) {
-      sendDeviceAlarmNotification({
-        imei,
-        deviceName: devName,
-        alarmType,
-        latitude,
-        longitude,
-        speed: speedKmh,
-        timestamp,
-      }).catch((e) => {
-        logger.error('FCM_ALARM_DISPATCH_FAILED', { imei, alarmType, error: e.message });
-      });
-    }
-  }
+  // Ignition/door changes and newly raised alarms → socket + push
+  notifyVehicleStatus({
+    imei,
+    prevStatus,
+    nextStatus: vehicleStatus,
+    deviceName: prevState?.name || '',
+    protocol: 'HQ',
+    latitude,
+    longitude,
+    speed: speedKmh,
+    timestamp,
+    basePayload: payload,
+  });
 
   // Persist trajectory and device status to MySQL
   saveLocationHistory({
@@ -1395,6 +1561,7 @@ function handleHqConfirm(socket, imei, fields, state) {
   // Detect and extract embedded GPS telemetry in V4 replies (e.g. *HQ,IMEI,V4,D1,002148,001157,A,0453.2879,N,00654.7874,E,0.00,0,280826,FFFEFBFF#)
   const gpsIdx = rest.findIndex((f, idx) => (f === 'A' || f === 'V' || f === 'B') && idx >= 1 && (rest[idx + 2] === 'N' || rest[idx + 2] === 'S'));
   let embeddedGps = null;
+  let statusHandled = false;
 
   if (gpsIdx !== -1 && rest.length >= gpsIdx + 8) {
     const timeRaw = rest[gpsIdx - 1];
@@ -1439,6 +1606,9 @@ function handleHqConfirm(socket, imei, fields, state) {
     }
 
     if (latitude !== null && longitude !== null) {
+      const prevState = deviceStates.get(imei);
+      const prevStatus = prevState?.vehicleStatus || null;
+
       embeddedGps = {
         latitude,
         longitude,
@@ -1452,7 +1622,7 @@ function handleHqConfirm(socket, imei, fields, state) {
       // 1. Update in-memory device state
       updateDeviceState(imei, {
         lastLocation: embeddedGps,
-        vehicleStatus: vehicleStatus || parseEquStatus(equStatus),
+        vehicleStatus: vehicleStatus?.known ? vehicleStatus : (prevStatus || parseEquStatus(equStatus)),
         lastActivityAt: new Date().toISOString(),
       });
 
@@ -1508,42 +1678,45 @@ function handleHqConfirm(socket, imei, fields, state) {
 
       gpsEventEmitter.emit('gps:update', v4Payload);
 
-      if (vehicleStatus?.alarms && vehicleStatus.alarms.length > 0) {
-        gpsEventEmitter.emit('gps:alarm', v4Payload);
-
-        const devState = getDeviceState(imei);
-        const devName = devState?.name || '';
-        for (const alarmType of vehicleStatus.alarms) {
-          sendDeviceAlarmNotification({
-            imei,
-            deviceName: devName,
-            alarmType,
-            latitude,
-            longitude,
-            speed: speedKmh,
-            timestamp,
-          }).catch(() => {});
-        }
-      }
+      notifyVehicleStatus({
+        imei,
+        prevStatus,
+        nextStatus: vehicleStatus,
+        deviceName: prevState?.name || '',
+        protocol: 'HQ',
+        latitude,
+        longitude,
+        speed: speedKmh,
+        timestamp,
+        basePayload: v4Payload,
+      });
+      statusHandled = true;
     }
-  } else if (vehicleStatus) {
+  }
+
+  // Status-only V4 reply (no usable GPS): still notify over socket + push.
+  if (!statusHandled && vehicleStatus?.known) {
+    const prevState = deviceStates.get(imei);
+    const prevStatus = prevState?.vehicleStatus || null;
+    const lastLoc = prevState?.lastLocation || {};
+
     updateDeviceState(imei, {
       vehicleStatus,
       lastActivityAt: new Date().toISOString(),
     });
 
-    if (vehicleStatus.alarms && vehicleStatus.alarms.length > 0) {
-      const devState = getDeviceState(imei);
-      const devName = devState?.name || '';
-      for (const alarmType of vehicleStatus.alarms) {
-        sendDeviceAlarmNotification({
-          imei,
-          deviceName: devName,
-          alarmType,
-          timestamp: new Date().toISOString(),
-        }).catch(() => {});
-      }
-    }
+    notifyVehicleStatus({
+      imei,
+      prevStatus,
+      nextStatus: vehicleStatus,
+      deviceName: prevState?.name || '',
+      protocol: 'HQ',
+      latitude: lastLoc.latitude ?? null,
+      longitude: lastLoc.longitude ?? null,
+      speed: 0,
+      timestamp: new Date().toISOString(),
+      basePayload: { event: 'HQ_STATUS_UPDATE', protocol: 'HQ', cmd: `V4_${cmdConfirmed}`, equStatusHex: equStatus },
+    });
   }
 
   const payload = {
@@ -2060,6 +2233,7 @@ module.exports = {
   nmeaToDecimal,
   parseHqMessage,
   parseEquStatus,
+  parseGt06TerminalInfo,
   formatV1Timestamp,
   buildHqAck,
   buildAck,

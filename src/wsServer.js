@@ -195,6 +195,7 @@ function initWebSocketServer(httpServer) {
   const EVENTS_TO_FORWARD = [
     'gps:update',
     'gps:alarm',
+    'gps:status_change',
     'gps:heartbeat',
     'gps:login',
     'gps:lbs',

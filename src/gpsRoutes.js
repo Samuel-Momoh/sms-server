@@ -58,11 +58,14 @@ const { fetchPlayStoreVersion } = require('./services/playStore');
 const { sendAccountDeletionOtp, sendPasswordResetOtp, sendDuplicateDeviceRegistrationAlert } = require('./services/emailService');
 const {
   sendDeviceAlarmNotification,
+  sendDeviceStatusNotification,
   sendDeviceCommandConfirmNotification,
   sendPushNotification,
   getAlarmNotificationContent,
   getCommandConfirmNotificationContent,
 } = require('./services/fcmService');
+
+const VEHICLE_STATUS_TYPES = ['IGNITION_ON', 'IGNITION_OFF', 'DOOR_OPEN', 'DOOR_CLOSED'];
 const { gpsEventEmitter } = require('./gpsEvents');
 const {
   adminAuth,
@@ -2297,6 +2300,43 @@ function handleTestEmit(req, res) {
     }
   }
 
+  // Simulate ignition / door changes: statusType=IGNITION_ON|IGNITION_OFF|DOOR_OPEN|DOOR_CLOSED (comma-separated ok)
+  const rawStatus = req.body?.statusType || req.query?.statusType;
+  const statusTypes = (Array.isArray(rawStatus) ? rawStatus : String(rawStatus || '').split(','))
+    .map((t) => String(t).trim().toUpperCase())
+    .filter((t) => VEHICLE_STATUS_TYPES.includes(t));
+  if (statusTypes.length > 0) {
+    emittedEvents.push('gps:status_change');
+    const devName = getDeviceState(targetImei)?.name || '';
+    for (const statusType of statusTypes) {
+      const { title, body } = getAlarmNotificationContent(statusType, devName, targetImei, speed);
+      gpsEventEmitter.emit('gps:status_change', {
+        event: 'VEHICLE_STATUS_CHANGE',
+        protocol: 'HQ',
+        imei: targetImei,
+        statusType,
+        title,
+        body,
+        accOn: statusType.startsWith('IGNITION') ? statusType === 'IGNITION_ON' : isAccOn,
+        doorOpen: statusType.startsWith('DOOR') ? statusType === 'DOOR_OPEN' : doorOpen,
+        latitude: lat,
+        longitude: lon,
+        speed_kmh: speed,
+        timestamp: nowUtc,
+        isTestEmit: true,
+      });
+      sendDeviceStatusNotification({
+        imei: targetImei,
+        deviceName: devName,
+        statusType,
+        latitude: lat,
+        longitude: lon,
+        speed,
+        timestamp: nowUtc,
+      }).catch(() => {});
+    }
+  }
+
   const customEvent = req.body?.event || req.query?.event;
   if (customEvent && !emittedEvents.includes(customEvent)) {
     emittedEvents.push(customEvent);
@@ -2493,6 +2533,17 @@ async function handleTestFcm(req, res) {
     }
 
     for (const alarm of alarms) {
+      // IGNITION_ON/OFF and DOOR_OPEN/CLOSED go out as type STATUS_CHANGE
+      if (VEHICLE_STATUS_TYPES.includes(alarm)) {
+        await sendDeviceStatusNotification({
+          imei: cleanImei,
+          statusType: alarm,
+          latitude: 4.898115,
+          longitude: 6.907373,
+          speed: 45,
+        });
+        continue;
+      }
       await sendDeviceAlarmNotification({
         imei: cleanImei,
         alarmType: alarm,
